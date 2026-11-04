@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -41,7 +42,7 @@ def config_text(series):
              f"{TARGET_OPTION}=y", "CONFIG_TARGET_ROOTFS_SQUASHFS=y",
              "CONFIG_JSON_OVERVIEW_IMAGE_INFO=y", "CONFIG_LUCI_LANG_zh_Hans=y",
              "CONFIG_IMAGEOPT=y", "CONFIG_VERSIONOPT=y", "CONFIG_VERSION_FILENAMES=y",
-             "CONFIG_ALL_KMODS=y", "CONFIG_ALL_NONSHARED=y",
+             "CONFIG_ALL_KMODS=y",
              *(f"CONFIG_PACKAGE_{package}=y" for package in sorted(PACKAGES | {manager}))]
     if series == "25.12":
         lines.append("CONFIG_USE_APK=y")
@@ -186,6 +187,17 @@ class ConfigValidationTests(unittest.TestCase):
             self.assertTrue(CONFIG_CHECK.check(self.config, series))
         self.config.write_text(config_text("25.12").replace("CONFIG_USE_APK=y\n", ""))
         self.assertTrue(CONFIG_CHECK.check(self.config, "25.12"))
+
+    def test_non_kernel_bulk_package_builds_are_rejected(self):
+        for option in ("CONFIG_ALL", "CONFIG_ALL_NONSHARED"):
+            with self.subTest(option=option):
+                self.config.write_text(config_text("24.10") + f"{option}=y\n")
+                self.assertTrue(any(option in error for error in CONFIG_CHECK.check(self.config)))
+
+    def test_all_kernel_modules_are_required(self):
+        self.config.write_text(config_text("24.10").replace("CONFIG_ALL_KMODS=y\n", ""))
+        self.assertTrue(any("CONFIG_ALL_KMODS" in error
+                            for error in CONFIG_CHECK.check(self.config)))
 
 
 class FirmwareValidationTests(unittest.TestCase):
@@ -386,6 +398,26 @@ class ReleaseCollectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output already exists"):
             COLLECT.collect(self.source, self.output, self.fixture.build_info)
         self.assertEqual(stale.read_bytes(), b"keep user data")
+
+    @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
+    def test_kernel_archive_contains_modules_and_native_index(self):
+        packages = self.source / "packages"
+        packages.mkdir()
+        for name, contents in (("kmod-test_1_aarch64.ipk", b"module"),
+                               ("Packages.gz", b"native index"),
+                               ("Packages", b"text index"),
+                               ("index.json", b"{}"),
+                               ("unrelated_1_aarch64.ipk", b"userspace")):
+            (packages / name).write_bytes(contents)
+        archive = self.root / "kernel-modules.tar.zst"
+        names = COLLECT.collect_kernel_packages(self.source, archive, "24.10")
+        self.assertIn("kmod-test_1_aarch64.ipk", names)
+        self.assertIn("Packages.gz", names)
+        self.assertNotIn("unrelated_1_aarch64.ipk", names)
+        tar_path = self.root / "kernel-modules.tar"
+        subprocess.run(["zstd", "-q", "-d", str(archive), "-o", str(tar_path)], check=True)
+        with tarfile.open(tar_path) as compressed:
+            self.assertEqual(set(compressed.getnames()), set(names))
 
 
 if __name__ == "__main__":

@@ -99,13 +99,7 @@ mkdir -p files
 cp -a -- "$PROJECT_DIR/files/." files/
 chmod 0755 files/etc/uci-defaults/99-project-settings
 make defconfig
-
-# ALL_KMODS/ALL_NONSHARED already selected eligible packages as m. Compare the
-# shared feed metadata with official release indexes to catch unpublished apps.
-python3 "$PROJECT_DIR/scripts/package-feed.py" select "$SOURCE_DIR" --release "$RELEASE"
-make defconfig
-python3 "$PROJECT_DIR/scripts/package-feed.py" plan "$SOURCE_DIR" --release "$RELEASE"
 python3 "$PROJECT_DIR/scripts/check-config.py" .config --release "$RELEASE"
 
 echo "OpenWrt $RELEASE source ready: $SOURCE_DIR"
-echo "Next: make download -j8, then make -j$(nproc) BUILD_LOG=1"
+echo "Next: make download -j$(nproc), then make -j$(nproc) BUILD_LOG=1"

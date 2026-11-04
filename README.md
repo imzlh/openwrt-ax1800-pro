@@ -11,7 +11,7 @@
 
 版本、源码提交、配置片段和补丁顺序统一由 [sources.lock.json](sources.lock.json) 管理。核心、官方 feeds 和 Argon 都固定到具体提交。
 
-25.12.6 是 2026 年 10 月 18 日发布的上游稳定版。本次先在提交 `d2f704a` 修复并补编 25.12.5 的完整软件包仓库，再升级到 25.12.6；两个版本分别保留固件、同次构建的软件包和清单，均以稳定 Release 发布。
+25.12.6 是 2026 年 10 月 18 日发布的上游稳定版。两个版本分别保留固件及同次构建的全部兼容内核包，均以稳定 Release 发布。
 
 ## 默认配置
 
@@ -26,7 +26,7 @@
 
 推送构建相关改动到 `main` 会并行构建两个版本。也可进入 **Actions → Build AX1800 Pro → Run workflow**：`release=all` 构建两版，或选择 `24.10` / `25.12`；`jobs=auto` 使用 runner 全部 CPU，内存不足时可改为 `2`。
 
-每个版本独立准备源码、下载、编译、验证和发布。一版失败不会取消另一版。下载缓存和 ccache 按版本隔离，每次运行保存更新。编译失败会单线程重试；失败时也收集来源信息和日志。
+每个版本独立准备源码、下载、编译、验证和发布。一版失败不会取消另一版。下载缓存和 ccache 按版本隔离，每次运行保存更新；编译使用所选并发数（默认 runner 全部 CPU），失败时直接保留详细日志，不再从头单线程重跑。
 
 源码下载优先尝试 OpenWrt 官方源码 CDN，未命中时继续使用包定义的 GNU 等上游镜像，始终校验原有哈希。Actions 限制单镜像重试，并在连接失败或持续低速时切换，减少 GNU 镜像重定向超时造成的等待。
 
@@ -36,9 +36,8 @@
 | --- | --- |
 | Releases | `main` 自动创建每版独立的稳定发布；tag 为 `ax1800pro-v版本-r运行编号.尝试编号`；两种镜像、设备 manifest、profiles.json、build-info.json、SHA256SUMS |
 | `openwrt-版本-jdcloud-ax1800pro-运行编号-尝试编号` artifact | 与 Release 相同的已校验附件，保留 30 天 |
-| `packages-版本-运行编号-尝试编号` artifact | 同次编译的完整软件包仓库压缩包与清单，保留 30 天 |
-| `openwrt-版本-系列-packages.tar.zst` Release 附件 | 同次编译的全部可选 `kmod-*`、目标专用包、官方源没有的用户态包及其依赖，保留完整 APK / opkg 仓库索引；使用方法见[软件包仓库](docs/customization.md#额外软件包仓库) |
-| `package-plan.json` / `package-inventory.json` Release 附件 | 记录官方索引、实际选择、目标／依赖排除项、已生成包文件与哈希；漏掉任何已选包会阻止发布 |
+| `packages-版本-运行编号-尝试编号` artifact | 同次构建的全部兼容 `kmod-*` 和目标仓库索引，保留 30 天 |
+| `openwrt-版本-系列-kernel-modules.tar.zst` Release 附件 | 同次构建的全部兼容 `kmod-*` 和安装索引，可解压后配置为本地软件源 |
 | `build-info-版本-运行编号-尝试编号` artifact | 配置、来源提交、补丁摘要及日志，保留 14 天 |
 
 发布前同时验证设备、版本、包管理器、必要运行包、镜像校验和与结构。必须同时生成可通过校验的 sysupgrade 和 factory，才会发布该版本。`SHA256SUMS` 覆盖所有发布附件。
@@ -83,7 +82,7 @@ cd "$HOME/build/ax1800pro-25"
 # 与 Actions 相同的下载策略；不限制正常大文件下载的总时长。
 export CURL_OPTIONS='--connect-timeout 10 --retry 1 --retry-delay 1 --speed-limit 1024 --speed-time 30'
 export WGET_OPTIONS='--tries=2 --timeout=30 --dns-timeout=10 --connect-timeout=10'
-make download -j8
+make download -j"$(nproc)"
 make -j"$(nproc)" BUILD_LOG=1
 ```
 
@@ -97,8 +96,7 @@ python3 scripts/collect-release.py \
   "$HOME/build/ax1800pro-25/bin/targets/qualcommax/ipq60xx" \
   artifacts/25.12/release --release 25.12 \
   --build-info artifacts/25.12/build-info.json \
-  --package-source "$HOME/build/ax1800pro-25" \
-  --package-archive openwrt-25.12.6-25.12-packages.tar.zst
+  --kernel-packages openwrt-25.12.6-25.12-kernel-modules.tar.zst
 ```
 
 `Check project` 工作流执行静态检查及两版真实源码准备、补丁应用、feeds 安装、`make defconfig` 和 fstools 解包打补丁检查；完整固件由 `Build AX1800 Pro` 编译。自动检查不能替代真机启动、网口、双频无线、Overlay 持久化和升级回归验证。

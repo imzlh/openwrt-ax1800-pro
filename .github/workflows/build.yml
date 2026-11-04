@@ -73,6 +73,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/openwrt-${{ matrix.version }}/.ccache
       CCACHE_MAXSIZE: 3G
       CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - name: Checkout project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,12 +126,14 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ runner.os }}-openwrt-ccache-v4-${{ matrix.series }}-${{ matrix.version }}-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ runner.os }}-openwrt-ccache-v4-${{ matrix.series }}-${{ matrix.version }}-${{ hashFiles('sources.lock.json') }}-
+          restore-keys: |
+            ${{ runner.os }}-openwrt-ccache-v4-${{ matrix.series }}-${{ matrix.version }}-${{ hashFiles('sources.lock.json') }}-
+            ${{ runner.os }}-openwrt-ccache-v4-${{ matrix.series }}-${{ matrix.version }}-
 
       - name: Download sources
         run: |
-          if ! make -C "$SOURCE_DIR" download -j8 V=s 2>&1 | tee artifacts/logs/download.log; then
-            make -C "$SOURCE_DIR" download -j1 V=s 2>&1 | tee artifacts/logs/download-retry.log
+          if ! make -C "$SOURCE_DIR" download -j"$BUILD_JOBS" V=s 2>&1 | tee artifacts/logs/download.log; then
+            make -C "$SOURCE_DIR" download -j2 V=s 2>&1 | tee artifacts/logs/download-retry.log
           fi
 
       - name: Save download cache
@@ -141,10 +144,14 @@ jobs:
           path: ${{ env.SOURCE_DIR }}/dl
           key: ${{ steps.dl.outputs.cache-primary-key }}
 
-      - name: Compile firmware
+      - name: Compile firmware and all compatible kernel packages
+        run: make -C "$SOURCE_DIR" -j"$BUILD_JOBS" V=s BUILD_LOG=1 2>&1 | tee artifacts/logs/build.log
+
+      - name: Report compiler cache
+        if: always()
         run: |
-          if ! make -C "$SOURCE_DIR" -j"$BUILD_JOBS" BUILD_LOG=1 2>&1 | tee artifacts/logs/build.log; then
-            make -C "$SOURCE_DIR" -j1 V=s BUILD_LOG=1 2>&1 | tee artifacts/logs/build-retry.log
+          if [[ -x "$SOURCE_DIR/staging_dir/host/bin/ccache" ]]; then
+            "$SOURCE_DIR/staging_dir/host/bin/ccache" --show-stats 2>&1 | tee artifacts/logs/ccache.log
           fi
 
       - name: Save compiler cache
@@ -161,14 +168,13 @@ jobs:
           mkdir -p artifacts/logs
           python3 scripts/build-info.py "$SOURCE_DIR" artifacts --release "$SERIES" 2>&1 | tee artifacts/logs/metadata.log
 
-      - name: Verify firmware and complete package feed, then stage release attachments
+      - name: Verify firmware and stage release attachments
         run: |
           python3 scripts/check-config.py "$SOURCE_DIR/.config" --release "$SERIES"
           python3 scripts/check-kernel.py "$SOURCE_DIR" --release "$SERIES"
           python3 scripts/check-firmware.py "$TARGET_DIR" --release "$SERIES"
           python3 scripts/collect-release.py "$TARGET_DIR" artifacts/release --release "$SERIES" --build-info artifacts/build-info.json \
-            --package-source "$SOURCE_DIR" \
-            --package-archive "openwrt-${VERSION}-${SERIES}-packages.tar.zst"
+            --kernel-packages "openwrt-${VERSION}-${SERIES}-kernel-modules.tar.zst"
 
       - name: Upload firmware and release attachments
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -179,14 +185,11 @@ jobs:
           compression-level: 0
           retention-days: 30
 
-      - name: Upload complete matching package repositories
+      - name: Upload matching kernel packages
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: packages-${{ matrix.version }}-${{ github.run_number }}-${{ github.run_attempt }}
-          path: |
-            artifacts/release/*-packages.tar.zst
-            artifacts/release/package-plan.json
-            artifacts/release/package-inventory.json
+          path: ${{ env.TARGET_DIR }}/packages/
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -204,8 +207,6 @@ jobs:
             artifacts/kernel.config
             artifacts/modules.builtin
             artifacts/feeds.conf.default
-            artifacts/package-plan.json
-            ${{ env.SOURCE_DIR }}/package-inventory.json
             artifacts/local-changes.patch
             ${{ env.SOURCE_DIR }}/logs/
           if-no-files-found: warn
@@ -222,4 +223,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "AX1800 Pro OpenWrt ${VERSION} (r${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT})" \
             --latest="$latest" \
-            --notes "JDCloud RE-SS-01，OpenWrt ${VERSION}，eMMC ext4 Overlay。稳定版；包含 sysupgrade、factory、完整匹配的软件包仓库及漏包校验清单，刷写和软件源配置请参阅仓库 README。"
+            --notes "JDCloud RE-SS-01，OpenWrt ${VERSION}，eMMC ext4 Overlay。包含 sysupgrade、factory 和同次构建的全部兼容内核包；刷写与软件源配置请参阅仓库 README。"

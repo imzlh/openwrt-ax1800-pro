@@ -13,18 +13,12 @@ import tarfile
 from project import DEFAULT_RELEASE, load_release
 
 spec = importlib.util.spec_from_file_location(
-    "package_feed", Path(__file__).with_name("package-feed.py"))
-package_feed = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(package_feed)
-
-spec = importlib.util.spec_from_file_location(
     "check_firmware", Path(__file__).with_name("check-firmware.py"))
 firmware = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firmware)
 
 
-def collect(directory, output, build_info, series=DEFAULT_RELEASE,
-            package_source=None, package_archive=None):
+def collect(directory, output, build_info, series=DEFAULT_RELEASE, kernel_packages=None):
     directory, output, build_info = map(Path, (directory, output, build_info))
     release = load_release(series)
     verified = firmware.verify(directory, series)
@@ -43,9 +37,6 @@ def collect(directory, output, build_info, series=DEFAULT_RELEASE,
             raise ValueError(f"Build provenance mismatch: {key}")
     if output.exists():
         raise ValueError(f"Release output already exists; use a new directory: {output}")
-    if bool(package_source) != bool(package_archive):
-        raise ValueError("Package source and archive name must be specified together")
-    inventory = package_feed.verify(Path(package_source), series) if package_source else None
     names = verified["images"] + [verified["manifest"], verified["profiles"]]
     output.parent.mkdir(parents=True, exist_ok=True)
     # Build in an isolated sibling and publish the complete directory at once.
@@ -57,14 +48,11 @@ def collect(directory, output, build_info, series=DEFAULT_RELEASE,
         (staging / "build-info.json").write_bytes(info_bytes)
         # Verify copied images too, so staging cannot hide source changes.
         firmware.verify(staging, series)
-        if inventory is not None:
-            if Path(package_archive).name != package_archive or not package_archive.endswith(".tar.zst"):
-                raise ValueError("Expected a local .tar.zst package archive name")
-            collect_packages(Path(package_source), staging / package_archive, inventory)
-            shutil.copyfile(Path(package_source) / package_feed.PLAN, staging / package_feed.PLAN)
-            shutil.copyfile(Path(package_source) / package_feed.INVENTORY,
-                            staging / package_feed.INVENTORY)
-            names += [package_archive, package_feed.PLAN, package_feed.INVENTORY]
+        if kernel_packages:
+            if Path(kernel_packages).name != kernel_packages or not kernel_packages.endswith(".tar.zst"):
+                raise ValueError("Expected a local .tar.zst kernel package archive name")
+            collect_kernel_packages(directory, staging / kernel_packages, series)
+            names.append(kernel_packages)
         sums = "".join(f"{firmware.sha256(staging / name)}  {name}\n"
                        for name in sorted(names + ["build-info.json"]))
         (staging / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
@@ -72,29 +60,38 @@ def collect(directory, output, build_info, series=DEFAULT_RELEASE,
     return sorted(names + ["build-info.json", "SHA256SUMS"])
 
 
-def collect_packages(source, output, inventory):
-    """Keep every audited repository intact, including its native signed index."""
-    source, output = Path(source), Path(output)
+def collect_kernel_packages(target, output, series=DEFAULT_RELEASE):
+    """Archive every built kmod and the indexes needed to install it."""
+    target, output = Path(target), Path(output)
+    package_root = target / "packages"
+    if not package_root.is_dir():
+        raise ValueError(f"Missing target package repository: {package_root}")
+    files = sorted(path for path in package_root.iterdir() if path.is_file())
+    modules = [path for path in files if path.suffix in (".ipk", ".apk") and
+               (path.name.startswith("kmod-") or "-kmod-" in path.name)]
+    if not modules:
+        raise ValueError("No kernel module packages found")
+    native = "packages.adb" if load_release(series)["package_manager"] == "apk" else "Packages.gz"
+    indexes = [path for path in files if path.name.startswith("Packages") or
+               path.name in ("index.json", "manifest", "packages.adb")]
+    if not any(path.name == native for path in indexes):
+        raise ValueError(f"Missing installable repository index: {package_root / native}")
+    selected = sorted(set(modules + indexes))
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         raise ValueError(f"Package archive already exists: {output}")
-    with tempfile.TemporaryDirectory(prefix=".package-feed-", dir=output.parent) as temporary:
-        tar_path = Path(temporary) / "packages.tar"
+    with tempfile.TemporaryDirectory(prefix=".kernel-feed-", dir=output.parent) as temporary:
+        tar_path = Path(temporary) / "kernel-modules.tar"
         with tarfile.open(tar_path, "w") as archive:
-            for relative, expected in inventory["files_sha256"].items():
-                path = source / "bin" / relative
-                if firmware.sha256(path) != expected:
-                    raise ValueError(f"Package repository changed during staging: {relative}")
-                # OpenWrt may symlink shared packages; include their actual contents.
-                archive.dereference = True
-                archive.add(path, relative, recursive=False)
-            for name in (package_feed.PLAN, package_feed.INVENTORY):
-                archive.add(source / name, name, recursive=False)
+            archive.dereference = True
+            for path in selected:
+                archive.add(path, path.name, recursive=False)
         try:
             subprocess.run(["zstd", "-q", "-f", "-19", str(tar_path), "-o", str(output)],
                            check=True)
         except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError("zstd is required to create package archive") from error
+            raise ValueError("zstd is required to create kernel package archive") from error
+    return [path.name for path in selected]
 
 
 def main():
@@ -102,12 +99,11 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--build-info", type=Path, required=True)
-    parser.add_argument("--package-source", type=Path)
-    parser.add_argument("--package-archive")
+    parser.add_argument("--kernel-packages")
     parser.add_argument("--release", default=DEFAULT_RELEASE)
     args = parser.parse_args()
     for name in collect(args.directory, args.output, args.build_info, args.release,
-                        args.package_source, args.package_archive):
+                        args.kernel_packages):
         print(f"Staged release attachment: {name}")
 
 
